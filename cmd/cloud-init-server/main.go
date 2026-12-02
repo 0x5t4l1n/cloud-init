@@ -1,19 +1,10 @@
-// SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-//
-// SPDX-License-Identifier: MIT
-
 package main
 
-//	@Title						OpenCHAMI Cloud-Init Server API
-//	@Version					1.0.0
-//	@Description				API for cloud-init clients using the OpenCHAMI cloud-init server
-//	@License.name				MIT
-//	@License.url				https://github.com/OpenCHAMI/.github/blob/main/LICENSE
-//
-//	@securityDefinitions.apikey	BearerAuth
-//	@in							header
-//	@name						Authorization
-//	@description				Supply a JWT as: Bearer <token>.
+//	@Title			OpenCHAMI Cloud-Init Server API
+//	@Version		1.0.0
+//	@Description	API for cloud-init clients using the OpenCHAMI cloud-init server
+//	@License.name	MIT
+//	@License.url	https://github.com/OpenCHAMI/.github/blob/main/LICENSE
 
 import (
 	"fmt"
@@ -23,6 +14,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OpenCHAMI/cloud-init/internal/memstore"
+	openchami_middleware "github.com/OpenCHAMI/cloud-init/internal/middleware"
+	"github.com/OpenCHAMI/cloud-init/internal/quackstore"
+	"github.com/OpenCHAMI/cloud-init/internal/smdclient"
+	"github.com/OpenCHAMI/cloud-init/pkg/cistore"
+	"github.com/OpenCHAMI/cloud-init/pkg/wgtunnel"
 	"github.com/OpenCHAMI/jwtauth/v5"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -31,16 +28,10 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/rs/zerolog/pkgerrors"
+
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
-
-	"github.com/openchami/cloud-init/internal/memstore"
-	openchami_middleware "github.com/openchami/cloud-init/internal/middleware"
-	"github.com/openchami/cloud-init/internal/quackstore"
-	"github.com/openchami/cloud-init/internal/smdclient"
-	"github.com/openchami/cloud-init/pkg/cistore"
-	"github.com/openchami/cloud-init/pkg/wgtunnel"
 )
 
 var (
@@ -94,7 +85,7 @@ func setupFlags(flags *pflag.FlagSet) {
 	flags.StringVar(&ciEndpoint, "listen", getEnv("LISTEN", "0.0.0.0:27777"), "Server IP and port for cloud-init-server to listen on")
 	flags.StringVar(&tokenEndpoint, "token-url", getEnv("TOKEN_URL", "http://opaal:3333/token"), "OIDC server endpoint to fetch new tokens from (for SMD access)")
 	flags.StringVar(&smdEndpoint, "smd-url", getEnv("SMD_URL", "http://smd:27779"), "Server host and port for running SMD (do not include /hsm/v2)")
-	flags.StringVar(&jwksUrl, "jwks-url", getEnv("JWKS_URL", ""), "JWT keyserver URL for admin authentication; admin APIs are unavailable without it")
+	flags.StringVar(&jwksUrl, "jwks-url", getEnv("JWKS_URL", ""), "JWT keyserver URL, required to enable secure route")
 	flags.StringVar(&accessToken, "access-token", getEnv("ACCESS_TOKEN", ""), "Encoded JWT access token")
 	flags.StringVar(&clusterName, "cluster-name", getEnv("CLUSTER_NAME", ""), "Name of the cluster")
 	flags.StringVar(&region, "region", getEnv("REGION", ""), "Region of the cluster")
@@ -233,7 +224,7 @@ func startServer() error {
 			secureRouteEnable = true
 		}
 	} else {
-		fmt.Println("No JWKS URL provided; admin APIs will be unavailable")
+		fmt.Println("No JWKS URL provided; secure route will be disabled")
 	}
 
 	// Create SMD client
@@ -278,15 +269,11 @@ func startServer() error {
 
 	// Create router
 	router := chi.NewRouter()
-	var peerRemovalQueue *PeerRemovalQueue
-	if wgInterfaceManager != nil {
-		peerRemovalQueue = NewPeerRemovalQueue(wgInterfaceManager)
-	}
 
 	// Add middleware
 	router.Use(
 		middleware.RequestID,
-		middleware.RealIP, //nolint:staticcheck // Preserve existing proxy behavior after the chi upgrade.
+		middleware.RealIP,
 		middleware.Logger,
 		middleware.Recoverer,
 		middleware.StripSlashes,
@@ -295,8 +282,8 @@ func startServer() error {
 	)
 
 	// Setup routes
-	initCiClientRouter(router, handler, wgInterfaceManager, peerRemovalQueue)
-	initCiAdminRouter(router, handler, keyset)
+	initCiClientRouter(router, handler, wgInterfaceManager)
+	initCiAdminRouter(router, handler)
 
 	// Add secure routes if JWKS is configured
 	if secureRouteEnable && keyset != nil {
@@ -328,7 +315,7 @@ func parseBool(str string) bool {
 	return strings.EqualFold(str, "true") || str == "1"
 }
 
-func initCiClientRouter(router chi.Router, handler *CiHandler, wgInterfaceManager *wgtunnel.InterfaceManager, peerRemovalQueue *PeerRemovalQueue) {
+func initCiClientRouter(router chi.Router, handler *CiHandler, wgInterfaceManager *wgtunnel.InterfaceManager) {
 	// Add cloud-init endpoints to router
 	router.Get("/openapi.json", DocsHandler)
 	router.Get("/version", VersionHandler)
@@ -343,14 +330,13 @@ func initCiClientRouter(router chi.Router, handler *CiHandler, wgInterfaceManage
 		router.Get("/vendor-data", VendorDataHandler(handler.sm, handler.store, baseUrl))
 		router.Get("/{group}.yaml", GroupUserDataHandler(handler.sm, handler.store))
 	}
-	router.Post("/phone-home/{id}", PhoneHomeHandler(peerRemovalQueue, handler.sm))
+	router.Post("/phone-home/{id}", PhoneHomeHandler(wgInterfaceManager, handler.sm))
 	router.Post("/wg-init", wgtunnel.AddClientHandler(wgInterfaceManager, handler.sm))
 }
 
-func initCiAdminRouter(router chi.Router, handler *CiHandler, keyset *jwtauth.JWTAuth) {
+func initCiAdminRouter(router chi.Router, handler *CiHandler) {
 	// admin API subrouter
 	router.Route("/admin/", func(r chi.Router) {
-		r.Use(adminJWTMiddleware(keyset))
 
 		// Cluster Defaults
 		r.Get("/cluster-defaults", GetClusterDataHandler(handler.store))

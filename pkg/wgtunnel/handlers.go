@@ -1,7 +1,3 @@
-// SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-//
-// SPDX-License-Identifier: MIT
-
 package wgtunnel
 
 import (
@@ -11,9 +7,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/OpenCHAMI/cloud-init/internal/smdclient"
 	"github.com/rs/zerolog/log"
-
-	"github.com/openchami/cloud-init/internal/smdclient"
 )
 
 // PublicKeyRequest represents the JSON payload for a WireGuard public key.
@@ -112,7 +107,7 @@ func AddClientHandler(im *InterfaceManager, smdClient smdclient.SMDClientInterfa
 
 		// Add the client to the WireGuard configuration.
 		log.Info().Msgf("Adding WireGuard peer: PublicKey=%s, ClientVPNIP=%s, ClientIP=%s\n", publicKey, clientVPNIP, clientIP)
-		if err := im.AddPeer(publicKey, clientVPNIP, clientIP); err != nil {
+		if err := im.AddPeer(im.GetInterfaceName(), publicKey, clientVPNIP, clientIP); err != nil {
 			http.Error(w, "Failed to configure WireGuard tunnel: "+err.Error(), http.StatusInternalServerError)
 			return
 		}

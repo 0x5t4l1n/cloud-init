@@ -1,7 +1,3 @@
-// SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-//
-// SPDX-License-Identifier: MIT
-
 package smdclient
 
 import (
@@ -19,7 +15,7 @@ import (
 	"time"
 
 	base "github.com/Cray-HPE/hms-base"
-	"github.com/openchami/smd/v2/pkg/sm"
+	"github.com/OpenCHAMI/smd/v2/pkg/sm"
 	"github.com/rs/zerolog/log"
 )
 
@@ -45,16 +41,12 @@ type SMDClientInterface interface {
 
 // SMDClient is a client for SMD
 type SMDClient struct {
-	refreshLock       sync.Mutex
 	clusterName       string
 	smdClient         *http.Client
-	tokenClient       *http.Client
 	smdBaseURL        string
 	tokenEndpoint     string
 	accessToken       string
-	accessTokenMutex  sync.Mutex
 	nodes             map[string]NodeMapping
-	components        map[string]base.Component
 	nodesMutex        *sync.RWMutex
 	nodes_last_update time.Time
 	stopCacheRefresh  chan struct{}
@@ -94,7 +86,7 @@ func NewSMDClient(clusterName, baseurl, jwtURL, accessToken, certPath string, in
 		if err != nil {
 			return nil, fmt.Errorf("failed to read cert from path %s: %v", certPath, err)
 		}
-		certPool = x509.NewCertPool()
+		certPool := x509.NewCertPool()
 		certPool.AppendCertsFromPEM(cacert)
 	}
 
@@ -114,19 +106,14 @@ func NewSMDClient(clusterName, baseurl, jwtURL, accessToken, certPath string, in
 	}
 
 	client := &SMDClient{
-		clusterName: clusterName,
-		smdClient:   c,
-		tokenClient: &http.Client{
-			Transport: c.Transport,
-			Timeout:   c.Timeout,
-		},
+		clusterName:       clusterName,
+		smdClient:         c,
 		smdBaseURL:        baseurl,
 		tokenEndpoint:     jwtURL,
 		accessToken:       accessToken,
 		nodesMutex:        &sync.RWMutex{},
 		nodes_last_update: time.Now(),
 		nodes:             make(map[string]NodeMapping),
-		components:        make(map[string]base.Component),
 		stopCacheRefresh:  make(chan struct{}),
 		ipToXname:         make(map[string]string),
 		macToXname:        make(map[string]string),
@@ -170,6 +157,7 @@ func (s *SMDClient) StopCacheRefresh() {
 	s.stopOnce.Do(func() {
 		close(s.stopCacheRefresh)
 	})
+	close(s.stopCacheRefresh)
 }
 
 // ClusterName returns the name of the cluster
@@ -178,7 +166,7 @@ func (s *SMDClient) ClusterName() string {
 }
 
 // getSMD is a helper function to initialize the SMDClient
-func (s *SMDClient) getSMD(ep string, smd any) error {
+func (s *SMDClient) getSMD(ep string, smd interface{}) error {
 	url := s.smdBaseURL + ep
 	var resp *http.Response
 	// Manage fetching a new JWT if we initially fail
@@ -188,22 +176,25 @@ func (s *SMDClient) getSMD(ep string, smd any) error {
 		if err != nil {
 			return err
 		}
-		usedToken := s.currentAccessToken()
-		req.Header.Set("Authorization", "Bearer "+usedToken)
+		req.Header.Set("Authorization", "Bearer "+s.accessToken)
 		resp, err = s.smdClient.Do(req)
 		if err != nil {
 			return err
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
-			_ = resp.Body.Close()
 			// Request failed; handle appropriately (based on whether or not
 			// this was a fresh JWT)
 			log.Info().Msg("Cached JWT was rejected by SMD")
 			if !freshToken {
 				log.Info().Msg("Fetching new JWT and retrying...")
 				// Try to refresh the token and retry once
-				if err := s.refreshTokenIfCurrent(usedToken); err != nil {
-					return fmt.Errorf("refreshing rejected SMD access token: %w", err)
+				if err2 := s.RefreshToken(); err2 != nil {
+					// If token refresh fails, refresh will attempt again.
+					// While effectively we could ignore the error, it helps
+					// to see why the failure is occurring in case the error
+					// is unusual (RefreshToken() has a few different failure
+					// modes).
+					log.Debug().Err(err).Msg("failed to refresh token")
 				}
 				freshToken = true
 			} else {
@@ -236,159 +227,99 @@ func (s *SMDClient) getSMD(ep string, smd any) error {
 	return nil
 }
 
-func (s *SMDClient) currentAccessToken() string {
-	s.accessTokenMutex.Lock()
-	defer s.accessTokenMutex.Unlock()
-	return s.accessToken
-}
-
 // PopulateNodes fetches the Ethernet interface data from the SMD server and populates the nodes map
 // with the corresponding node information, including MAC addresses, IP addresses, descriptions, and group membership.
 func (s *SMDClient) PopulateNodes() {
+	s.nodesMutex.Lock()
+	defer s.nodesMutex.Unlock()
 	var ethIfaceArray []sm.CompEthInterfaceV2
 	ep := "/hsm/v2/Inventory/EthernetInterfaces/"
 	if err := s.getSMD(ep, &ethIfaceArray); err != nil {
 		log.Error().Err(err).Msg("Failed to get SMD data")
 		return
 	}
-
-	nextNodes := make(map[string]NodeMapping)
 	log.Debug().Msgf("Populating nodes with %d Ethernet interfaces", len(ethIfaceArray))
-	for _, ethIface := range ethIfaceArray {
-		if existingNode, exists := nextNodes[ethIface.CompID]; exists {
+	for _, ep := range ethIfaceArray {
+		if existingNode, exists := s.nodes[ep.CompID]; exists {
 			found := false
 			for index, existingInterface := range existingNode.Interfaces {
-				if strings.EqualFold(existingInterface.MAC, ethIface.MACAddr) {
+				if strings.EqualFold(existingInterface.MAC, ep.MACAddr) {
 					// found the interface.  Update the IP and Description
 					found = true
 					// Update the IP and Description
-					if len(ethIface.IPAddrs) > 0 {
-						existingInterface.IP = ethIface.IPAddrs[0].IPAddr
+					if len(ep.IPAddrs) > 0 {
+						existingInterface.IP = ep.IPAddrs[0].IPAddr
 					}
-					existingInterface.Desc = ethIface.Desc
+					existingInterface.Desc = ep.Desc
 					existingNode.Interfaces[index] = existingInterface
 				}
 			}
 			if !found {
 				// This is a new interface.  Add it to the map
 				newInterface := NodeInterface{
-					MAC:  ethIface.MACAddr,
-					Desc: ethIface.Desc,
+					MAC:  ep.MACAddr,
+					Desc: ep.Desc,
 				}
-				if len(ethIface.IPAddrs) > 0 {
-					newInterface.IP = ethIface.IPAddrs[0].IPAddr
+				if len(ep.IPAddrs) > 0 {
+					newInterface.IP = ep.IPAddrs[0].IPAddr
 				}
 				existingNode.Interfaces = append(existingNode.Interfaces, newInterface)
+				s.nodes[ep.CompID] = existingNode
 			}
-			nextNodes[ethIface.CompID] = existingNode
 		} else { // This is a new node
 			newNode := NodeMapping{
-				Xname: ethIface.CompID,
+				Xname: ep.CompID,
 			}
 			newInterface := NodeInterface{
-				MAC:  ethIface.MACAddr,
-				Desc: ethIface.Desc,
+				MAC:  ep.MACAddr,
+				Desc: ep.Desc,
 			}
-			log.Debug().Msgf("Adding new node %s with MAC %s and IPs: %v", ethIface.CompID, ethIface.MACAddr, ethIface.IPAddrs)
-			if len(ethIface.IPAddrs) > 0 {
-				newInterface.IP = ethIface.IPAddrs[0].IPAddr
+			log.Debug().Msgf("Adding new node %s with MAC %s and IPs: %v", ep.CompID, ep.MACAddr, ep.IPAddrs)
+			if len(ep.IPAddrs) > 0 {
+				newInterface.IP = ep.IPAddrs[0].IPAddr
 			}
 			newNode.Interfaces = append(newNode.Interfaces, newInterface)
-			nextNodes[ethIface.CompID] = newNode
+			s.nodes[ep.CompID] = newNode
 		}
 	}
 
-	var componentArray base.ComponentArray
-	if err := s.getSMD("/hsm/v2/State/Components?type=Node", &componentArray); err != nil {
-		log.Error().Err(err).Msg("Failed to get SMD component data")
-		return
-	}
-	nextComponents := make(map[string]base.Component, len(componentArray.Components))
-	for _, component := range componentArray.Components {
-		if component == nil || component.ID == "" {
-			continue
-		}
-		nextComponents[component.ID] = cloneComponent(*component)
-	}
-	if len(nextComponents) == 0 {
-		log.Error().Msg("SMD component data was empty")
-		return
-	}
-	for xname := range nextNodes {
-		if _, found := nextComponents[xname]; !found {
-			log.Error().Str("xname", xname).Msg("SMD component data missing node from Ethernet interface inventory")
-			return
-		}
-	}
-
+	// Populate group membership for all nodes
 	log.Debug().Msg("Fetching group membership for all nodes")
-	memberships := make([]sm.Membership, 0)
-	if err := s.getSMD("/hsm/v2/memberships?type=node", &memberships); err != nil {
-		log.Error().Err(err).Msg("Failed to get SMD node memberships")
-		return
-	}
-
-	groupsByXname := make(map[string][]string, len(memberships))
-	for _, membership := range memberships {
-		groupsByXname[membership.ID] = membership.GroupLabels
-	}
-	for xname, node := range nextNodes {
-		node.Groups = []string{}
-		if groups, found := groupsByXname[xname]; found && groups != nil {
-			node.Groups = groups
+	for xname, node := range s.nodes {
+		ml := new(sm.Membership)
+		membershipEp := "/hsm/v2/memberships/" + xname
+		if err := s.getSMD(membershipEp, ml); err != nil {
+			log.Debug().Err(err).Msgf("Failed to get group membership for %s", xname)
+			node.Groups = []string{} // Empty groups if fetch fails
+		} else {
+			node.Groups = ml.GroupLabels
 		}
-		nextNodes[xname] = node
+		s.nodes[xname] = node
 	}
 
 	// Build reverse indexes for O(1) lookups
 	log.Debug().Msg("Building reverse indexes")
-	nextIPToXname := make(map[string]string)
-	nextMACToXname := make(map[string]string)
-	nextWGIPToXname := make(map[string]string)
+	s.ipToXname = make(map[string]string)
+	s.macToXname = make(map[string]string)
+	s.wgipToXname = make(map[string]string)
 
-	for xname, node := range nextNodes {
+	for xname, node := range s.nodes {
 		for _, iface := range node.Interfaces {
 			if iface.IP != "" {
-				nextIPToXname[strings.ToLower(iface.IP)] = xname
+				s.ipToXname[strings.ToLower(iface.IP)] = xname
 			}
 			if iface.MAC != "" {
-				nextMACToXname[strings.ToLower(iface.MAC)] = xname
+				s.macToXname[strings.ToLower(iface.MAC)] = xname
 			}
 			if iface.WGIP != "" {
-				nextWGIPToXname[strings.ToLower(iface.WGIP)] = xname
+				s.wgipToXname[strings.ToLower(iface.WGIP)] = xname
 			}
 		}
 	}
 
-	s.nodesMutex.Lock()
-	defer s.nodesMutex.Unlock()
-
-	for xname, nextNode := range nextNodes {
-		currentNode, found := s.nodes[xname]
-		if !found {
-			continue
-		}
-		for nextIndex, nextInterface := range nextNode.Interfaces {
-			for _, currentInterface := range currentNode.Interfaces {
-				if currentInterface.WGIP == "" || !strings.EqualFold(currentInterface.MAC, nextInterface.MAC) {
-					continue
-				}
-				nextNode.Interfaces[nextIndex].WGIP = currentInterface.WGIP
-				nextWGIPToXname[strings.ToLower(currentInterface.WGIP)] = xname
-				break
-			}
-		}
-		nextNodes[xname] = nextNode
-	}
-
-	s.nodes = nextNodes
-	s.components = nextComponents
-	s.ipToXname = nextIPToXname
-	s.macToXname = nextMACToXname
-	s.wgipToXname = nextWGIPToXname
 	s.nodes_last_update = time.Now()
 	log.Debug().Msgf("Nodes map populated with %d nodes, %d IP mappings, %d MAC mappings",
-		len(nextNodes), len(nextIPToXname), len(nextMACToXname))
+		len(s.nodes), len(s.ipToXname), len(s.macToXname))
 }
 
 // IDfromMAC returns the ID of the xname that has the MAC address
@@ -470,28 +401,12 @@ func (s *SMDClient) ComponentInformation(id string) (base.Component, error) {
 	if strings.Trim(id, " \t") == "" {
 		return node, ErrEmptyID
 	}
-
-	s.nodesMutex.RLock()
-	if component, found := s.components[id]; found {
-		s.nodesMutex.RUnlock()
-		return cloneComponent(component), nil
-	}
-	s.nodesMutex.RUnlock()
-
 	ep := "/hsm/v2/State/Components/" + id
 	err := s.getSMD(ep, &node)
 	if err != nil {
 		return node, err
 	}
 	return node, nil
-}
-
-func cloneComponent(component base.Component) base.Component {
-	if component.Enabled != nil {
-		enabled := *component.Enabled
-		component.Enabled = &enabled
-	}
-	return component
 }
 
 // ComponentInformationWithRetry wraps ComponentInformation with exponential backoff retry logic
@@ -501,7 +416,7 @@ func (s *SMDClient) ComponentInformationWithRetry(id string, maxRetries int) (ba
 	var lastErr error
 	var node base.Component
 
-	for attempt := range maxRetries {
+	for attempt := 0; attempt < maxRetries; attempt++ {
 		node, err := s.ComponentInformation(id)
 		if err == nil {
 			// Success - return immediately

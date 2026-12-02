@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-#
-# SPDX-License-Identifier: MIT
 # syntax=docker/dockerfile:1.7
 FROM ubuntu:24.04 AS duckdb-ext
 ARG TARGETARCH
@@ -29,7 +26,7 @@ RUN mkdir -p "$DUCKDB_HOME"
 
 # Preinstall whatever you need
 RUN duckdb -c "INSTALL 'json';" \
- && duckdb -c "INSTALL 'parquet';"
+ && duckdb -c "INSTALL 'parquet';" 
 
 # -------- runtime image --------
 FROM ubuntu:24.04
@@ -37,11 +34,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates iproute2 wireguard-tools tini \
  && rm -rf /var/lib/apt/lists/*
 
-# GoReleaser Docker v2 stages binaries under their target platform. Keep the
-# BINARY_DIR can be overridden for manual builds with a root-level binary.
-ARG TARGETPLATFORM
-ARG BINARY_DIR=${TARGETPLATFORM}
-COPY ${BINARY_DIR}/cloud-init-server /usr/local/bin/cloud-init-server
+COPY cloud-init-server /usr/local/bin/cloud-init-server
 
 #Set the golang modcache
 ENV GOMODCACHE=/tmp/.cache
@@ -69,3 +62,4 @@ ENV LISTEN="0.0.0.0:27777"
 USER 65534:65534
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/usr/local/bin/cloud-init-server"]
+

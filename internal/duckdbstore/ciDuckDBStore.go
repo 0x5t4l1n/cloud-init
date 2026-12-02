@@ -1,7 +1,3 @@
-// SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-//
-// SPDX-License-Identifier: MIT
-
 package duckdbstore
 
 import (
@@ -10,9 +6,8 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/OpenCHAMI/cloud-init/pkg/cistore"
 	_ "github.com/marcboeker/go-duckdb"
-
-	"github.com/openchami/cloud-init/pkg/cistore"
 )
 
 type DuckDBStore struct {

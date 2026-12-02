@@ -1,7 +1,3 @@
-// SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-//
-// SPDX-License-Identifier: MIT
-
 package quackstore
 
 import (
@@ -10,9 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/OpenCHAMI/cloud-init/pkg/cistore"
 	"github.com/OpenCHAMI/quack/quack"
-
-	"github.com/openchami/cloud-init/pkg/cistore"
 )
 
 // QuackStore implements the cistore.Store interface using Quack for persistence

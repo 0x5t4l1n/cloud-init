@@ -1,13 +1,8 @@
-// SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-//
-// SPDX-License-Identifier: MIT
-
 package wgtunnel
 
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -125,8 +120,8 @@ func GetUsableIP(network *net.IPNet) (net.IP, error) {
 // If the peer already exists, it returns the existing IP address.
 // Otherwise, it allocates a new IP address for the peer and stores the peer configuration.
 func (m *InterfaceManager) IpForPeer(peerName string, publicKey string) string {
-	m.peersMutex.Lock()
-	defer m.peersMutex.Unlock()
+	m.peersMutex.RLock()
+	defer m.peersMutex.RUnlock()
 	log.Debug().Msgf("Allocating IP for peer: PeerName=%s, PublicKey=%s\n", peerName, publicKey)
 	if _, ok := m.peers[peerName]; !ok {
 		// Peer not found.  Store the peer and return the IP.
@@ -151,49 +146,21 @@ func (m *InterfaceManager) IpForPeer(peerName string, publicKey string) string {
 	return m.peers[peerName].IP.IP.String()
 }
 
-func (m *InterfaceManager) GetPublicKey(peerName string) (string, bool) {
-	m.peersMutex.RLock()
-	defer m.peersMutex.RUnlock()
-	peer, ok := m.peers[peerName]
-	if !ok {
-		return "", false
-	}
-	return peer.PublicKey, true
-}
-
 func (m *InterfaceManager) RemovePeer(peerName string) error {
-	m.peersMutex.RLock()
-	peer, found := m.peers[peerName]
-	interfaceName := m.interfaceName
-	m.peersMutex.RUnlock()
-	if !found {
-		return nil
-	}
-
-	if err := exec.Command("wg", "set", interfaceName, "peer", peer.PublicKey, "remove").Run(); err != nil {
+	m.peersMutex.Lock()
+	defer m.peersMutex.Unlock()
+	if err := exec.Command("wg", "set", m.interfaceName, "peer", m.peers[peerName].PublicKey, "remove").Run(); err != nil {
 		log.Error().Err(err).Msgf("Failed to remove peer (%s)", peerName)
 		return err
 	}
-
-	m.peersMutex.Lock()
-	defer m.peersMutex.Unlock()
-	currentPeer, found := m.peers[peerName]
-	if found && currentPeer.PublicKey == peer.PublicKey {
-		delete(m.peers, peerName)
-		if err := m.ipManager.Release(peer.IP); err != nil {
-			log.Error().Err(err).Msgf("Failed to release peer IP (%s)", peerName)
-			return err
-		}
-	}
+	delete(m.peers, peerName)
 	return nil
 }
 
 func (m *InterfaceManager) GetPeers() map[string]PeerConfig {
 	m.peersMutex.RLock()
 	defer m.peersMutex.RUnlock()
-	peers := make(map[string]PeerConfig, len(m.peers))
-	maps.Copy(peers, m.peers)
-	return peers
+	return m.peers
 }
 
 func (m *InterfaceManager) PublicKey() (string, error) {
@@ -258,6 +225,7 @@ func (m *InterfaceManager) StartServer() error {
 
 	log.Info().
 		Str("Interface Name", m.interfaceName).
+		Str("Private Key", m.privateKey).
 		Str("Public Key", m.publicKey).
 		Int("Listen Port", m.listenPort).
 		Str("IP Address", m.ipAddress.String()).
@@ -280,8 +248,19 @@ func (m *InterfaceManager) StopServer() error {
 	return nil
 }
 
-func (m *InterfaceManager) AddPeer(publicKey, vpnIP, clientIP string) error {
-	return AddWireGuardPeer(m.interfaceName, publicKey, vpnIP, clientIP)
+func (m *InterfaceManager) AddPeer(peerName, publicKey, vpnIP, clientIP string) error {
+	m.peersMutex.RLock()
+	defer m.peersMutex.RUnlock()
+
+	// Add the peer to the WireGuard configuration
+	if err := AddWireGuardPeer(m.interfaceName, publicKey, vpnIP, clientIP); err != nil {
+		return err
+	}
+	m.peers[peerName] = PeerConfig{
+		PublicKey: publicKey,
+		IP:        net.IPAddr{IP: net.ParseIP(vpnIP), Zone: ""},
+	}
+	return nil
 }
 
 // AddWireGuardPeer adds a peer to the WireGuard configuration.

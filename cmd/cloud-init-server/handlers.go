@@ -1,7 +1,3 @@
-// SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-//
-// SPDX-License-Identifier: MIT
-
 package main
 
 import (
@@ -9,14 +5,14 @@ import (
 	"io"
 	"net/http"
 
+	// Import to run swag.Register() to generated docs
+	_ "github.com/OpenCHAMI/cloud-init/docs"
+	"github.com/OpenCHAMI/cloud-init/internal/smdclient"
+	"github.com/OpenCHAMI/cloud-init/pkg/cistore"
+	"github.com/OpenCHAMI/cloud-init/pkg/wgtunnel"
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog/log"
 	"github.com/swaggo/swag"
-
-	// Import to run swag.Register() to generated docs
-	_ "github.com/openchami/cloud-init/docs"
-	"github.com/openchami/cloud-init/internal/smdclient"
-	"github.com/openchami/cloud-init/pkg/cistore"
 )
 
 type CiHandler struct {
@@ -83,9 +79,6 @@ func DocsHandler(w http.ResponseWriter, r *http.Request) {
 //	@Failure		400		{object}	nil
 //	@Failure		500		{object}	nil
 //	@Param			data	body		cistore.ClusterDefaults	true	"Cluster defaults data"
-//	@Security		BearerAuth
-//	@Failure		401	{string}	string	"Missing or invalid bearer JWT"
-//	@Failure		503	{string}	string	"Admin JWT verifier unavailable"
 //	@Router			/admin/cluster-defaults [post]
 func SetClusterDataHandler(store cistore.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -124,9 +117,6 @@ func SetClusterDataHandler(store cistore.Store) http.HandlerFunc {
 //	@Produce		json
 //	@Success		200	{object}	cistore.ClusterDefaults
 //	@Failure		500	{object}	nil
-//	@Security		BearerAuth
-//	@Failure		401	{string}	string	"Missing or invalid bearer JWT"
-//	@Failure		503	{string}	string	"Admin JWT verifier unavailable"
 //	@Router			/admin/cluster-defaults [get]
 func GetClusterDataHandler(store cistore.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -163,9 +153,6 @@ func GetClusterDataHandler(store cistore.Store) http.HandlerFunc {
 //	@Failure		500				{object}	nil
 //	@Param			id				path		string							true	"Node ID"
 //	@Param			instance-info	body		cistore.OpenCHAMIInstanceInfo	true	"Instance info data"
-//	@Security		BearerAuth
-//	@Failure		401	{string}	string	"Missing or invalid bearer JWT"
-//	@Failure		503	{string}	string	"Admin JWT verifier unavailable"
 //	@Router			/admin/instance-info/{id} [put]
 func InstanceInfoHandler(sm smdclient.SMDClientInterface, store cistore.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +207,7 @@ func InstanceInfoHandler(sm smdclient.SMDClientInterface, store cistore.Store) h
 //	@Param			hostname		formData	string	true	"Node's given hostname"
 //	@Param			fqdn			formData	string	true	"Node's given fully-qualified domain name"
 //	@Router			/phone-home/{id} [post]
-func PhoneHomeHandler(peerRemovalQueue *PeerRemovalQueue, sm smdclient.SMDClientInterface) http.HandlerFunc {
+func PhoneHomeHandler(wg *wgtunnel.InterfaceManager, sm smdclient.SMDClientInterface) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -262,10 +249,12 @@ func PhoneHomeHandler(peerRemovalQueue *PeerRemovalQueue, sm smdclient.SMDClient
 			Msgf("Received phone home data: pub_key_rsa=%s, pub_key_ecdsa=%s, pub_key_ed25519=%s, instance_id=%s, hostname=%s, fqdn=%s",
 				pubKeyRsa, pubKeyEcdsa, pubKeyEd25519, instanceId, hostname, fqdn)
 
-		if peerRemovalQueue != nil && !peerRemovalQueue.TryEnqueue(peerName) {
-			http.Error(w, "WireGuard peer removal queue is full", http.StatusServiceUnavailable)
-			return
+		if wg != nil {
+			go func() {
+				_ = wg.RemovePeer(peerName) // Explicitly ignoring the error here.  There's nothing to do with it within the goroutine.
+			}()
+
+			w.WriteHeader(http.StatusOK)
 		}
-		w.WriteHeader(http.StatusOK)
 	}
 }

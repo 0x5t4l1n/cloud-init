@@ -1,7 +1,3 @@
-// SPDX-FileCopyrightText: Copyright © 2026 OpenCHAMI a Series of LF Projects, LLC
-//
-// SPDX-License-Identifier: MIT
-
 package smdclient
 
 import (
@@ -9,134 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestPopulateNodesBlockedRefreshDoesNotBlockCachedOperations(t *testing.T) {
-	tests := []struct {
-		name        string
-		blockedPath string
-	}{
-		{name: "blocked inventory request", blockedPath: "/hsm/v2/Inventory/EthernetInterfaces/"},
-		{name: "blocked bulk component request", blockedPath: "/hsm/v2/State/Components"},
-		{name: "blocked bulk membership request", blockedPath: "/hsm/v2/memberships"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var blockRefresh atomic.Bool
-			refreshStarted := make(chan struct{})
-			releaseRefresh := make(chan struct{})
-			var signalRefreshStarted sync.Once
-			var releaseRefreshOnce sync.Once
-
-			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == tt.blockedPath && blockRefresh.Load() {
-					signalRefreshStarted.Do(func() { close(refreshStarted) })
-					<-releaseRefresh
-				}
-
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
-				switch r.URL.Path {
-				case "/hsm/v2/Inventory/EthernetInterfaces/":
-					_, _ = w.Write([]byte(`[{"ComponentID":"x1000","MACAddress":"00:11:22:33:44:55","IPAddresses":[{"IPAddress":"192.168.1.1"}],"Description":"Test Node"}]`))
-				case "/hsm/v2/memberships":
-					if got := r.URL.Query().Get("type"); got != "node" {
-						t.Errorf("membership type query = %q, want node", got)
-					}
-					_, _ = w.Write([]byte(`[{"id":"x1000","groupLabels":["compute"],"partitionName":""}]`))
-				case "/hsm/v2/State/Components":
-					writeComponents(w, []string{"x1000"})
-				}
-			})
-			server := httptest.NewServer(handler)
-			defer server.Close()
-			release := func() {
-				releaseRefreshOnce.Do(func() { close(releaseRefresh) })
-			}
-			defer release()
-
-			client := &SMDClient{
-				smdClient:   server.Client(),
-				smdBaseURL:  server.URL,
-				nodesMutex:  &sync.RWMutex{},
-				nodes:       make(map[string]NodeMapping),
-				ipToXname:   make(map[string]string),
-				macToXname:  make(map[string]string),
-				wgipToXname: make(map[string]string),
-			}
-			client.PopulateNodes()
-
-			blockRefresh.Store(true)
-			refreshDone := make(chan struct{})
-			go func() {
-				client.PopulateNodes()
-				close(refreshDone)
-			}()
-
-			select {
-			case <-refreshStarted:
-			case <-time.After(time.Second):
-				t.Fatal("refresh did not reach blocked SMD handler")
-			}
-
-			lookupResult := make(chan struct {
-				xname string
-				err   error
-			}, 1)
-			go func() {
-				xname, err := client.IDfromIP("192.168.1.1")
-				lookupResult <- struct {
-					xname string
-					err   error
-				}{xname: xname, err: err}
-			}()
-
-			select {
-			case result := <-lookupResult:
-				require.NoError(t, result.err)
-				assert.Equal(t, "x1000", result.xname)
-			case <-time.After(time.Second):
-				t.Fatal("IDfromIP blocked on slow PopulateNodes network I/O")
-			}
-
-			addWGIPResult := make(chan error, 1)
-			go func() {
-				addWGIPResult <- client.AddWGIP("x1000", "10.99.0.2")
-			}()
-
-			select {
-			case err := <-addWGIPResult:
-				require.NoError(t, err)
-			case <-time.After(time.Second):
-				t.Fatal("AddWGIP blocked on slow PopulateNodes network I/O")
-			}
-
-			release()
-			select {
-			case <-refreshDone:
-			case <-time.After(time.Second):
-				t.Fatal("PopulateNodes did not finish after SMD response was released")
-			}
-
-			xname, err := client.IDfromIP("10.99.0.2")
-			require.NoError(t, err)
-			assert.Equal(t, "x1000", xname)
-			wgip, err := client.WGIPfromID("x1000")
-			require.NoError(t, err)
-			assert.Equal(t, "10.99.0.2", wgip)
-			groups, err := client.GroupMembership("x1000")
-			require.NoError(t, err)
-			assert.Equal(t, []string{"compute"}, groups)
-		})
-	}
-}
 
 // TestGroupMembershipCached verifies that Bug #1 is fixed:
 // GroupMembership should use the cache instead of making HTTP requests
@@ -157,10 +31,8 @@ func TestGroupMembershipCached(t *testing.T) {
 					"Description": "Test Node 1"
 				}
 			]`))
-		case "/hsm/v2/memberships":
-			_, _ = w.Write([]byte(`[{"id":"x1000","groupLabels":["compute","cabinet1"],"partitionName":""}]`))
-		case "/hsm/v2/State/Components":
-			writeComponents(w, []string{"x1000"})
+		case "/hsm/v2/memberships/x1000":
+			_, _ = w.Write([]byte(`{"GroupLabels": ["compute", "cabinet1"]}`))
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -176,10 +48,10 @@ func TestGroupMembershipCached(t *testing.T) {
 		wgipToXname: make(map[string]string),
 	}
 
+	// Populate cache - should make 2 requests (interfaces + membership)
 	initialRequests := requestCount
 	client.PopulateNodes()
 	populateRequests := requestCount - initialRequests
-	assert.Equal(t, 3, populateRequests)
 
 	// Verify group membership was cached
 	groups, err := client.GroupMembership("x1000")
@@ -226,13 +98,10 @@ func TestConcurrentReads(t *testing.T) {
 					"Description": "Test Node 2"
 				}
 			]`))
-		case "/hsm/v2/memberships":
-			_, _ = w.Write([]byte(`[
-				{"id":"x1000","groupLabels":["compute"],"partitionName":""},
-				{"id":"x1001","groupLabels":["io"],"partitionName":""}
-			]`))
-		case "/hsm/v2/State/Components":
-			writeComponents(w, []string{"x1000", "x1001"})
+		case "/hsm/v2/memberships/x1000":
+			_, _ = w.Write([]byte(`{"GroupLabels": ["compute"]}`))
+		case "/hsm/v2/memberships/x1001":
+			_, _ = w.Write([]byte(`{"GroupLabels": ["io"]}`))
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -309,15 +178,10 @@ func TestReverseIndexPerformance(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 
-		switch r.URL.Path {
-		case "/hsm/v2/Inventory/EthernetInterfaces/":
+		if r.URL.Path == "/hsm/v2/Inventory/EthernetInterfaces/" {
 			_, _ = w.Write([]byte(ethInterfaces))
-		case "/hsm/v2/memberships":
-			_, _ = w.Write([]byte(bulkMembershipsJSON(nodeCount)))
-		case "/hsm/v2/State/Components":
-			_, _ = w.Write([]byte(bulkComponentsJSON(nodeCount)))
-		default:
-			http.NotFound(w, r)
+		} else if len(r.URL.Path) >= len("/hsm/v2/memberships/") && r.URL.Path[:len("/hsm/v2/memberships/")] == "/hsm/v2/memberships/" {
+			_, _ = w.Write([]byte(`{"GroupLabels": ["compute"]}`))
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -396,10 +260,8 @@ func TestCaseInsensitiveLookup(t *testing.T) {
 					"Description": "Test Node"
 				}
 			]`))
-		case "/hsm/v2/memberships":
-			_, _ = w.Write([]byte(`[{"id":"x1000","groupLabels":["compute"],"partitionName":""}]`))
-		case "/hsm/v2/State/Components":
-			writeComponents(w, []string{"x1000"})
+		case "/hsm/v2/memberships/x1000":
+			_, _ = w.Write([]byte(`{"GroupLabels": ["compute"]}`))
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -459,10 +321,8 @@ func TestAddWGIPUpdatesReverseIndex(t *testing.T) {
 					"Description": "Test Node"
 				}
 			]`))
-		case "/hsm/v2/memberships":
-			_, _ = w.Write([]byte(`[{"id":"x1000","groupLabels":["compute"],"partitionName":""}]`))
-		case "/hsm/v2/State/Components":
-			writeComponents(w, []string{"x1000"})
+		case "/hsm/v2/memberships/x1000":
+			_, _ = w.Write([]byte(`{"GroupLabels": ["compute"]}`))
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -505,8 +365,7 @@ func BenchmarkIDfromIP(b *testing.B) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 
-		switch r.URL.Path {
-		case "/hsm/v2/Inventory/EthernetInterfaces/":
+		if r.URL.Path == "/hsm/v2/Inventory/EthernetInterfaces/" {
 			// Generate 1000 nodes
 			ethInterfaces := "["
 			for i := 0; i < 1000; i++ {
@@ -522,12 +381,8 @@ func BenchmarkIDfromIP(b *testing.B) {
 			}
 			ethInterfaces += "]"
 			_, _ = w.Write([]byte(ethInterfaces))
-		case "/hsm/v2/memberships":
-			_, _ = w.Write([]byte(bulkMembershipsJSON(1000)))
-		case "/hsm/v2/State/Components":
-			_, _ = w.Write([]byte(bulkComponentsJSON(1000)))
-		default:
-			http.NotFound(w, r)
+		} else if len(r.URL.Path) >= len("/hsm/v2/memberships/") && r.URL.Path[:len("/hsm/v2/memberships/")] == "/hsm/v2/memberships/" {
+			_, _ = w.Write([]byte(`{"GroupLabels": ["compute"]}`))
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -568,10 +423,8 @@ func BenchmarkGroupMembership(b *testing.B) {
 					"Description": "Test Node"
 				}
 			]`))
-		case "/hsm/v2/memberships":
-			_, _ = w.Write([]byte(`[{"id":"x1000","groupLabels":["compute","cabinet1","rack1"],"partitionName":""}]`))
-		case "/hsm/v2/State/Components":
-			writeComponents(w, []string{"x1000"})
+		case "/hsm/v2/memberships/x1000":
+			_, _ = w.Write([]byte(`{"GroupLabels": ["compute", "cabinet1", "rack1"]}`))
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -593,26 +446,4 @@ func BenchmarkGroupMembership(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_, _ = client.GroupMembership("x1000")
 	}
-}
-
-func bulkMembershipsJSON(nodeCount int) string {
-	memberships := "["
-	for i := 0; i < nodeCount; i++ {
-		if i > 0 {
-			memberships += ","
-		}
-		memberships += fmt.Sprintf(`{"id":"x%d","groupLabels":["compute"],"partitionName":""}`, i)
-	}
-	return memberships + "]"
-}
-
-func bulkComponentsJSON(nodeCount int) string {
-	components := `{"Components":[`
-	for i := range nodeCount {
-		if i > 0 {
-			components += ","
-		}
-		components += fmt.Sprintf(`{"ID":"x%d","Type":"Node","NID":"%d","Role":"compute"}`, i, i)
-	}
-	return components + "]}"
 }
